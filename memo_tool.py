@@ -164,14 +164,53 @@ def cats_to_show(cats):
 
 
 def collect_unfinished(seg):
-    """收集段里要滚动的任务: [(分类标题, 任务文本)]"""
+    """收集段里要滚动的任务: [(分类标题, 子标题，任务文本)]"""
     out, cur_cat = [], CATS_DEFAULT[0]
+    cur_sub=''
     for l in seg['lines']:
+        if l.startswith('#### '):
+            cur_sub=l.strip()
+            continue
         if l.startswith('### '):
             cur_cat = norm_cat(l)
+            cur_sub = ''
             continue
         if is_task(l) and task_state(l) in (' ', 'o', '?'):
-            out.append((cur_cat, task_text(l)))
+            out.append((cur_cat, cur_sub, task_text(l)))
+    return out
+
+def collect_sub(seg):
+    """收集段里的子分类结构: [(主分类标题, 子分类标题, [备注行])] 按出现顺序。
+    子分类为 '' 表示备注直接挂在主分类标题下。
+    备注只收紧跟标题的 --备注 行;遇到任务/其他正文就关闭备注区。"""
+    out=[]
+    cur_cat=CATS_DEFAULT[0]
+    zone=False          # 备注区开关: 刚出现标题,后面还在收 --备注 行
+    target=None         # 当前备注要追加进的列表(某条记录的第三个元素)
+    for l in seg['lines']:
+        if l.startswith('### '):
+            cur_cat=norm_cat(l)
+            zone, target=False, None        # 开区,但记录等真出现备注再建(惰性)
+            continue        
+
+        if l.startswith('#### '):
+            rec=(cur_cat, l.strip(), [])
+            out.append(rec)
+            zone, target= True, rec[2]
+            continue
+        if not zone:                        # 备注区关那么就过
+            continue
+        s=l.strip()                 
+        if not s:                           # 空行: 还在备注区里等
+            continue
+        if s.startswith('--备注'):
+            if target is None:
+                rec=(cur_cat, '', [])       # 备注挂在主分类下 → 建 sub='' 的记录
+                out.append(rec)
+                target=rec[2]
+            target.append(s)
+        else:
+            zone, target=False, None        # 第一个任务/正文行 → 关区
     return out
 
 
@@ -322,16 +361,43 @@ def roll_into(text, src_seg, src_key, today_head):
                 lines[j] = '- [→] ' + task_text(lines[j])
 
     # ② 组装今天段: 按标准分类顺序归位(1~4 标题空着也留)
-    cats, by_cat = [], {}
-    for cat, txt in rolled:
-        if cat not in by_cat:
+    subs = collect_sub(src_seg)                   # [(主分类, 子分类或'', [备注行])]
+    known = {(c, s) for c, s, _n in subs}         # 已知归属集合,兜底用
+    by_key, cats = {}, []
+    for cat, sub, txt in rolled:
+        if sub and (cat, sub) not in known:
+            sub = ''                              # 找不到归属块 → 归到分类直下,不许丢任务
+        if (cat, sub) not in by_key:
+            by_key[(cat, sub)] = []
+        by_key[(cat, sub)].append('- [ ] ' + retag_roll(txt, src_key))
+        if cat not in cats:
             cats.append(cat)
-            by_cat[cat] = []
-        by_cat[cat].append('- [ ] ' + retag_roll(txt, src_key))
+    for c, _s, _n in subs:                        # 名下有子分类的主分类也要出现(常驻)
+        if c not in cats:
+            cats.append(c)
     today = [today_head]
     for cat in cats_to_show(cats):
         today.append(cat)
-        today.extend(by_cat.get(cat, []))
+        for c2, s2, notes2 in subs:               # 分类级备注('' 记录)紧贴标题
+            if c2 == cat and s2 == '':
+                today.extend(notes2)
+        today.extend(by_key.get((cat, ''), []))   # 直属任务(无子分类)
+    for cat in cats_to_show(cats):
+        today.append(cat)
+        for c2, s2, notes2 in subs:               # 分类级备注('' 记录)紧贴标题
+            if c2 == cat and s2 == '':
+                today.extend(notes2)
+        today.extend(by_key.get((cat, ''), []))   # 直属任务(无子分类)
+        first = True
+        for c2, s2, notes2 in subs:               # 子分类块,保持出现顺序
+            if c2 != cat or s2 == '':
+                continue
+            if not first:
+                today.append('')                  # 块与块之间一个空行
+            first = False
+            today.append(s2)
+            today.extend(notes2)
+            today.extend(by_key.get((cat, s2), []))
 
     # ③ 今天段头不存在则追加到文件末尾
     if today_head not in [l.strip() for l in lines]:
